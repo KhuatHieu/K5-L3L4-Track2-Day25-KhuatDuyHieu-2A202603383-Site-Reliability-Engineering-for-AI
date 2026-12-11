@@ -83,11 +83,37 @@ Cơ chế: provider chỉ phục vụ ~16 req/s, starter nhận cả 35 req/s, n
 
 ## Phần D: Capacity, đầu gối, Little's law
 
-**D1.** Đầu gối trước và sau, goodput theo offered: _(điền)_
+**D1.** Đầu gối trước và sau. Nguồn: `results/before/ramp.csv` + `results/before/ramp_meta.json` (starter, chạy bằng `--out results/before`) và `results/ramp.csv` + `results/ramp_meta.json` (bản nộp). Tải open-loop Poisson chia đều 3 tenant, mỗi bậc 6 s.
 
-**D2.** Kiểm Little's law: _(điền)_
+| offered (req/s) | starter goodput | starter p95 TTFT | starter good_rate | bản nộp goodput | bản nộp p95 TTFT | bản nộp good_rate |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 3,5 | 152,9 | 1,0 | 3,5 | 152,9 | 1,0 |
+| 8 | 6,33 | 177,1 | 1,0 | 6,33 | 177,9 | 1,0 |
+| 12 | 11,83 | 371,1 | 1,0 | 11,83 | 371,8 | 1,0 |
+| 16 | **17,5** | 557,0 | 1,0 | **17,5** | 554,3 | 1,0 |
+| 20 | 9,67 | 1 323,8 | 0,5 | 17,33 | 723,5 | 0,8966 |
+| 24 | 9,67 | 2 789,6 | 0,4 | 16,83 | 786,4 | 0,6966 |
+| 28 | **3,17** | 4 802,0 | 0,1073 | **17,5** | 747,8 | 0,5932 |
 
-**D3.** Số replica cho 60 req/s và giả định: _(điền)_
+```
+goodput (req/s)   starter: ▁▂▄▇▄▄▁     bản nộp: ▁▂▄▇▇▇▇
+offered (req/s)            4 8 12 16 20 24 28
+```
+
+`first_step_below_slo_rps` = 20 ở cả hai (bậc đầu tiên có `good_rate` < 0,99); `max_goodput_rps` = 17,5 ở cả hai. Đầu gối không dời, vì đó là giới hạn vật lý 6 slot. Cái thay đổi là **hình dạng sau đầu gối**. Starter xếp hàng mọi thứ: TTFT tăng tuyến tính theo độ dài hàng đợi, đến 28 req/s p95 = 4,8 s và goodput sụp còn 3,17 req/s (18% đỉnh), dù `success_rate` vẫn 1,0. Đó là congestion collapse: provider bận phục vụ request đã trễ. Bản nộp từ chối phần vượt (429 tenant khi tenant > 6 req/s, 503 shed khi in-flight ≥ 16), nên p95 của request được nhận luôn < 800 ms và goodput ở 28 req/s = 17,5 = **100% `max_goodput_rps`** (yêu cầu ≥ 80%). Đánh đổi: `success_rate` ở 28 req/s giảm còn 0,6045, nhưng phần lỗi đó là lỗi nhanh, client có thể retry sau, thay vì lỗi chậm.
+
+**D2.** Kiểm Little's law `L = λ·W`:
+
+- **Thời gian phục vụ.** Từ `results/baseline.requests.jsonl` (không có hàng đợi): W = trung bình `total_ms` = 380,3 ms; theo tham số model thì `main-large` giữ slot ≈ 0,12 s TTFT + 31 × 8 ms ≈ 0,37 s.
+- **Thông lượng tối đa lý thuyết** với L = 6 slot luôn bận: λ_max = L / W = 6 / 0,380 ≈ **15,8 req/s** (16,3 nếu dùng 0,368 s chỉ phía provider).
+- **So với đo.** `max_goodput_rps` = 17,5 (`results/ramp_meta.json`), cao hơn ~10%. Lý do là cách tính: `goodput_rps` = số request tốt / 6 s cửa sổ phát tải, nhưng `run_load` chờ mọi request xong, nên request đến cuối bậc được phục vụ sau giây thứ 6 mà vẫn chia cho 6 s. Ở bậc 16 req/s, Poisson sinh 105 request (17,5 req/s danh nghĩa) và hàng đợi còn xả tiếp sau cửa sổ. Ở bậc 20–28 goodput dừng quanh 16,8–17,5, đúng mức trần ≈ 16 cộng phần xả cuối bậc, nên số đo khớp lý thuyết.
+- **Little cho hàng đợi.** Ở bậc 16 req/s, p50 TTFT 370 ms so với ~127 ms khi không tải, tức request chờ trung vị ~0,25 s. L trong gateway ≈ λ·W ≈ 17,5 × (0,37 + 0,25) ≈ 11 = 6 đang decode + ~5 đang chờ, dưới `max_inflight` 16 nên không shed (bậc này `success_rate` = 1,0). Ngược lại, giới hạn L ≤ 16 cho W_max ≈ 16 / 15,8 ≈ 1,0 s thời gian lưu, trong đó chờ tối đa ≈ (16 − 6) / 15,8 ≈ 0,63 s, khớp p95/p99 TTFT ở bậc 28 (747,8 / 948,3 ms; p99 vượt 800 vì Poisson cùng lúc nhiều request đúng ở mép).
+
+**D3.** Số replica cho 60 req/s trong SLO:
+
+- **Provider.** Một replica (6 slot) đạt tối đa ~15,8 req/s, nhưng ở gần 100% utilization thì đuôi TTFT sát ngưỡng (bậc 16: p95 554 ms; bậc 20: 723 ms). Tôi lên kế hoạch ở **~75% utilization ≈ 12 req/s/replica**, nơi đo được p95 371,8 ms, `good_rate` 1,0 và còn dư cho retry/jitter. 60 / 12 = 5 replica, **+1 dự phòng (N+1)** để chịu một replica sập hoặc đang deploy mà không vượt 15 req/s/replica: **6 replica provider (36 slot `main-large`)**.
+- **Gateway** không phải nút cổ chai (chặn request < 1 ms, chỉ chuyển tiếp stream). Theo Little, ở 60 req/s với W ≈ 0,5 s thì L ≈ 30 request đồng thời. Chọn **3 replica gateway** (N+1 và qua nhiều zone), mỗi replica `max_inflight` ≈ 16 × 6 / 3 = 32 để tổng in-flight khớp 6 × 16 = 96 của 6 provider replica. Khi đó bucket tenant phải chuyển sang Redis (C3), nếu không giới hạn tenant bị nhân ba.
+- **Giả định.** Phân phối prompt như lab (72 input token, 32 output token); tải Poisson, không có peak > 60 req/s; tenant phân bố đều. Quota ITPM: 60 req/s × 72 × 60 = 259 200 input token/phút; ở 20 req/s/tenant mỗi key cần 86 400 > 60 000 ITPM/key hiện tại, nên phải xin tăng quota hoặc chia key, nếu không 429 sẽ là nút cổ chai trước slot. Fallback `fallback-small` (12 slot, ~0,17 s/request ≈ 69 req/s/replica) gánh được toàn bộ 60 req/s ở chế độ degrade khi `main-large` sập, nên 1–2 replica fallback là đủ.
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
