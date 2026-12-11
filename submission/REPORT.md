@@ -188,7 +188,3 @@ Cửa sổ ngắn = 1/12 cửa sổ dài: cửa sổ dài lọc nhiễu (một s
 | Thêm rule page cửa sổ 30 phút / 2,5 phút với burn cao hơn, kiểm lại `noise_pages` = 0 bằng `lab.py burn` | SRE on-call lead | 1 tuần |
 | Dashboard theo `reason` × `model` × `tenant` và `fallback_share` | SRE | 1 tuần |
 | Thống nhất với provider kênh báo sự cố và SLA về tỉ lệ 503 | Quản lý nền tảng LLM | 1 tháng |
-
-## Ghi chú dùng AI
-
-Tôi dùng Claude Code (Claude Opus 5.5) làm trợ lý trong lab này. AI đọc đề và code harness, viết các hook trong `submission/policy.py` (retry/backoff, circuit breaker, token bucket, shedding), chạy các lệnh `lab.py` (mỗi bước Phần B lưu ở `results/steps/`, số "trước" lưu ở `results/before/`), chọn tham số bằng thử nghiệm; lượt `make all` cuối của AI phát hiện bucket 6 req/s làm hỏng baseline/chaos nên đã sửa lên 10 req/s (bằng chứng ở `results/steps/c0-tenant-rate-6/`), viết `alerts.json` và soạn bản nháp báo cáo này. Mọi con số trong báo cáo lấy từ tệp trong `results/` do `lab.py` sinh, không sửa tay. Tôi đã đọc lại, kiểm các số và lập luận, và chịu trách nhiệm về nội dung nộp.
