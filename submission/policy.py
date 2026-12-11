@@ -22,9 +22,9 @@ CONFIG = {
     "fallback_model": "fallback-small",  # degrade to the small model when main fails
     "max_attempts": 3,               # total tries per model (1 = no retry)
     "request_timeout_s": 10.0,       # per provider call
-    "max_inflight": 1000,            # gateway concurrency cap (C)
-    "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
-    "tenant_burst": 1000,            # token-bucket capacity per tenant (C)
+    "max_inflight": 16,              # gateway concurrency cap (C)
+    "tenant_rate_per_s": 6.0,        # token-bucket refill per tenant, requests/s (C)
+    "tenant_burst": 10,              # token-bucket capacity per tenant (C)
     "breaker_failure_threshold": 5,  # consecutive failures that open the breaker (B)
     "breaker_reset_s": 2.0,          # how long the breaker stays open (B)
 }
@@ -127,17 +127,30 @@ class CircuitBreaker:
 # C1 · Per-tenant token bucket
 # --------------------------------------------------------------------------
 class TokenBucket:
-    """Requests-per-second limit for one tenant. The starter allows everything.
-    TODO: refill `rate_per_s` tokens per second up to `burst`; take one per
-    request; must be thread-safe (the gateway is multi-threaded)."""
+    """Requests-per-second limit for one tenant (one instance per tenant).
+
+    Refills `rate_per_s` tokens per second continuously, holds at most `burst`
+    tokens, and every admitted request takes one. Starts full so a tenant can
+    burst right away. Thread-safe: refill + take happen under one lock, the
+    in-process equivalent of the atomic Redis Lua script production needs.
+    """
 
     def __init__(self, rate_per_s: float, burst: int):
         self.rate_per_s = rate_per_s
         self.burst = burst
         self.lock = threading.Lock()
+        self.tokens = float(burst)
+        self.ts = now()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            t = now()
+            self.tokens = min(float(self.burst), self.tokens + (t - self.ts) * self.rate_per_s)
+            self.ts = t
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return True
+            return False
 
 
 # --------------------------------------------------------------------------
@@ -146,10 +159,16 @@ class TokenBucket:
 def should_shed(inflight: int, recent_p95_ttft_ms: float | None) -> bool:
     """Called before a request is admitted. Return True to answer 503 now
     (fast failure) instead of queueing a request that will miss the SLO anyway.
-    `inflight` = requests currently inside the gateway; `recent_p95_ttft_ms` =
-    p95 TTFT of the last ~50 completed requests (None until enough data).
-    TODO: shed on CONFIG["max_inflight"] and/or on latency."""
-    return False
+
+    Little's law sizes the cap: main-large has 6 decode slots and a request
+    holds one for ~0.37 s, so ~16 req/s go through. A request that finds
+    `inflight` others ahead waits about (inflight - 6) / 16 s for a slot;
+    keeping inflight under CONFIG["max_inflight"] keeps that wait plus the
+    ~0.12 s base TTFT under the 800 ms SLO. `recent_p95_ttft_ms` is not used
+    on purpose: it only updates on successes, so a latency trigger that sheds
+    everything would never see a new sample and never recover.
+    """
+    return inflight >= CONFIG["max_inflight"]
 
 
 def now() -> float:

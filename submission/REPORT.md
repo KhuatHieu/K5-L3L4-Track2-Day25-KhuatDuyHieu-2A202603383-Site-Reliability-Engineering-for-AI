@@ -59,11 +59,27 @@ Chờ `retry-after` cứu `success_rate` (0,852 → 0,963: 9 request đổi từ
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
-**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`: _(điền)_
+**C1.** Cách chọn `tenant_rate_per_s` = 6, `tenant_burst` = 10, `max_inflight` = 16:
 
-**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau: _(điền)_
+- **Capacity.** `main-large` có 6 decode slot. Thời gian một request giữ slot W = trung bình `total_ms` trong `results/baseline.requests.jsonl` = 380,3 ms (TTFT ~127 ms + 31 token × 8,16 ms). Thông lượng tối đa ≈ 6 / 0,380 ≈ **15,8 req/s** (đo được `max_goodput_rps` 17,5 ở bước 16 req/s, `results/before/ramp_meta.json`; vượt nhẹ vì Poisson dồn nhiều request hơn trung bình trong 6 s).
+- **Rate.** Ba tenant thật (`shop`, `bank`, `batch`) chia ~16 req/s → ~5,3 req/s/tenant. Tôi đặt 6 req/s: cao hơn tải bình thường của `shop` (5 req/s) ~20% để tenant hợp lệ không tự bị chặn, và 3 × 6 = 18 req/s chỉ vượt capacity ~12%. Phần vượt đó do `max_inflight` gánh. Một tenant ồn bị giữ ở ~6/16 ≈ 38% capacity, phần còn lại dành cho tenant khác.
+- **Burst.** 10 token ≈ 1,7 s tải ở rate 6, đủ hấp thụ cụm Poisson của tải 5 req/s (shop không nhận 429 nào: `results/fairness.json` `shop.status_codes` = `{"200": 36}`), nhưng đủ nhỏ để một cú dồn chỉ thêm ~10 request ≈ 10 / 15,8 ≈ 0,6 s hàng đợi, vẫn trong 800 ms.
+- **`max_inflight` = 16.** Theo Little, ở đúng capacity L = λ·W ≈ 15,8 × 0,38 ≈ 6 request đang được phục vụ; cho thêm ~10 chờ thì request cuối chờ ≈ 10 / 15,8 ≈ 0,63 s + ~0,13 s TTFT ≈ 760 ms, sát ngưỡng 800 ms. Tôi đã thử 14, 16, 18 (bước 28 req/s): 14 shed 1 request ngay ở 16 req/s; 18 để lọt 25 request 200 có TTFT > 800 ms. 16 không shed ở 16 req/s và không có request trễ ở 28 req/s.
+- Kiểm chứng: noisy được nhận đúng 69 request trong 10 s (6 × 10 + 10 burst − 1) và 236 request bị 429 `tenant_rate_limit` (`results/fairness.json`).
 
-**C3.** Token bucket khi có nhiều replica và bản production: _(điền)_
+**C2.** 503/429 sớm so với xếp hàng. Số từ `results/before/fairness.json` (starter) và `results/fairness.json` (bản nộp), noisy 30 req/s + shop 5 req/s trong 10 s:
+
+| | shop good_rate | shop p95 TTFT | noisy good_rate | noisy status | tất cả good_rate |
+|---|---|---|---|---|---|
+| starter (xếp hàng chung) | 0,1111 | 9 424,2 ms | 0,0656 | 277×200, 28×429 (provider) | 0,0704 |
+| bản nộp (bucket + shed) | **1,0** | **503,9 ms** | 0,2262 | 69×200, 236×429 (gateway) | 0,3079 |
+
+Cơ chế: provider chỉ phục vụ ~16 req/s, starter nhận cả 35 req/s, nên hàng đợi ở decode slot tăng ~19 request mỗi giây. Request nào vào sau cũng phải chờ cả đống trước nó: p50 TTFT 6,5 s. Gần như mọi request đều **thành công nhưng vô dụng**: starter có 313 request 200 nhưng chỉ 0,0704 đạt TTFT, tức provider đốt capacity cho câu trả lời đã trễ SLO. Chặn ở gateway tốn < 0,2 ms (`total_ms` lớn nhất của request bị từ chối trong `results/fairness.requests.jsonl`), không chiếm slot, nên hàng đợi không phình và mọi request được nhận đều đạt SLO (good_rate của tenant nào cũng bằng success_rate). Kể cả noisy cũng có **nhiều** request tốt hơn trước: 69 so với ~20 (0,0656 × 305). Client nhận lỗi ngay thì có thể retry sau, chuyển hướng hoặc báo người dùng; request đứng 9 s trong hàng thì mất cả thời gian lẫn capacity. Ở Phần D cùng hiệu ứng: bước 28 req/s, goodput starter sụp còn 3,17 req/s, bản nộp giữ ở mức đỉnh nhờ shed (xem D1).
+
+**C3.** Token bucket khi gateway có nhiều replica:
+
+- **Sai ở đâu.** Bucket nằm trong bộ nhớ từng process. 3 replica sau load balancer thì mỗi replica có bucket riêng 6 req/s + burst 10, nên tenant thực tế được 18 req/s + burst 30, gấp ba giới hạn, đủ để một tenant ồn chiếm hết 16 req/s của provider. Nếu chia nhỏ (2 req/s/replica) thì sai theo chiều ngược lại: load balancer không chia đều (sticky connection, replica mới khởi động), tenant bị 429 khi tổng vẫn dưới hạn. `max_inflight` cũng chỉ đếm theo replica, trong khi slot provider là chung.
+- **Bản production cần:** (1) bucket dùng chung trong Redis, refill + kiểm + trừ trong **một script Lua** (`EVALSHA`) để nguyên tử; nếu GET rồi SET riêng thì hai replica đọc cùng số token và cùng cho qua (race). Lưu `tokens` + `ts` trong một hash có TTL, dùng giờ của Redis (`TIME`) để tránh lệch đồng hồ giữa replica. (2) **Giới hạn theo token LLM chứ không theo request**: provider tính ITPM/OTPM theo token (lab: 60 000 input token/phút/key, 429 + `retry-after`). Một request 8 000 token prompt nặng bằng ~100 request 72 token, nên bucket theo request vẫn để tenant gửi prompt dài làm cạn ITPM chung. Cần trừ trước theo `input_tokens` ước lượng + `max_tokens`, rồi điều chỉnh theo `gen_ai.usage.*` thật sau khi xong. (3) Hạn mức theo tenant cấu hình được (tier khác nhau), fail-open hay fail-closed khi Redis chết phải chọn rõ (tôi chọn fail-open kèm giới hạn cục bộ thô), và cảnh báo khi tỉ lệ 429 của một tenant tăng. (4) Admission theo tín hiệu chung: queue depth hoặc TTFT gần đây đo ở provider, không chỉ in-flight cục bộ.
 
 ## Phần D: Capacity, đầu gối, Little's law
 
