@@ -8,9 +8,9 @@
   "meta": {
     "scenario": "ramp",
     "seed": 25,
-    "policy_sha256": "24abb9375adced625b70ec348ec5bd501f3bda5eb16e092ca73c7d3a8ad9988c",
+    "policy_sha256": "ceddf969ac93982f42e9fd4adf6649eb7496d7f7083bb52d5c95fff7416b6782",
     "python": "3.15.2",
     "machine": "x86_64",
-    "finished_at": "2026-12-11T22:55:21+0700"
+    "finished_at": "2026-12-11T23:06:56+0700"
   }
 }
