@@ -19,8 +19,8 @@ import time
 # --------------------------------------------------------------------------
 CONFIG = {
     "primary_model": "main-large",
-    "fallback_model": None,          # e.g. "fallback-small"; None = no fallback
-    "max_attempts": 1,               # total tries per model (1 = no retry)
+    "fallback_model": "fallback-small",  # degrade to the small model when main fails
+    "max_attempts": 3,               # total tries per model (1 = no retry)
     "request_timeout_s": 10.0,       # per provider call
     "max_inflight": 1000,            # gateway concurrency cap (C)
     "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
@@ -29,6 +29,10 @@ CONFIG = {
     "breaker_reset_s": 2.0,          # how long the breaker stays open (B)
 }
 
+
+RETRYABLE_STATUSES = frozenset({500, 502, 503, 504})
+BACKOFF_BASE_S = 0.05
+BACKOFF_CAP_S = 0.3
 
 # --------------------------------------------------------------------------
 # B1 · Retry with backoff
@@ -39,33 +43,84 @@ def backoff_delay(attempt: int, retry_after_s: float | None, rng: random.Random)
     `retry_after_s` is the provider's `retry-after` header when it sent a 429,
     else None. TODO: exponential backoff with full jitter, honour retry-after,
     and cap the delay so a retry never blows the TTFT SLO on its own.
+
+    Full jitter: U(0, min(cap, base * 2^(attempt-1))). With base 50 ms and cap
+    300 ms the worst case for two retries is 0.1 + 0.2 s on top of ~120 ms
+    TTFT, still inside the 800 ms SLO. If the provider sent retry-after we
+    wait exactly that long: retrying earlier is guaranteed to hit 429 again.
     """
-    return 0.0
+    if retry_after_s is not None:
+        return float(retry_after_s)
+    ceiling = min(BACKOFF_CAP_S, BACKOFF_BASE_S * (2 ** (attempt - 1)))
+    return rng.uniform(0.0, ceiling)
 
 
 def is_retryable(status: int) -> bool:
-    """Which provider statuses are worth retrying? TODO: decide and justify."""
-    return False
+    """Which provider statuses are worth retrying?
+
+    Only transient, server-side failures: 500/502/503/504 (overloaded, bad
+    gateway, timeout). 4xx are deterministic (400 bad request, 401/403 auth,
+    404 unknown model, 413 too large): the same request fails the same way, so
+    a retry only adds load and latency.
+
+    429 is transient but NOT retried here: the provider's retry-after is
+    always >= 1 s, so waiting for it alone breaks the 800 ms TTFT SLO, and an
+    earlier retry is guaranteed to get 429 again. We fail fast and pass the
+    429 back to the client (see REPORT B3 for the numbers)."""
+    return status in RETRYABLE_STATUSES
 
 
 # --------------------------------------------------------------------------
 # B2 · Circuit breaker (one instance per model)
 # --------------------------------------------------------------------------
 class CircuitBreaker:
-    """TODO: closed -> open after N consecutive failures -> half-open after
-    `reset_s` (let one probe through) -> closed on success / open on failure.
-    The starter never opens, so every request keeps hammering a dead model."""
+    """Three states, thread-safe (the gateway calls it from many threads).
+
+    closed    -> every call allowed; `failure_threshold` consecutive failures
+                 open the breaker.
+    open      -> calls rejected immediately (gateway moves on to the fallback
+                 model) until `reset_s` has passed.
+    half_open -> exactly one probe is let through; success closes the breaker,
+                 failure re-opens it for another `reset_s`. Other callers keep
+                 being rejected while the probe is in flight.
+    """
 
     def __init__(self, failure_threshold: int, reset_s: float):
         self.failure_threshold = failure_threshold
         self.reset_s = reset_s
         self.state = "closed"
+        self.failures = 0
+        self.opened_at = 0.0
+        self.probe_in_flight = False
+        self.lock = threading.Lock()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            if self.state == "closed":
+                return True
+            if self.state == "open":
+                if now() - self.opened_at < self.reset_s:
+                    return False
+                self.state = "half_open"
+                self.probe_in_flight = False
+            # half_open: one probe at a time
+            if self.probe_in_flight:
+                return False
+            self.probe_in_flight = True
+            return True
 
     def record(self, success: bool) -> None:
-        pass
+        with self.lock:
+            if success:
+                self.state = "closed"
+                self.failures = 0
+                self.probe_in_flight = False
+                return
+            self.failures += 1
+            if self.state == "half_open" or self.failures >= self.failure_threshold:
+                self.state = "open"
+                self.opened_at = now()
+                self.probe_in_flight = False
 
 
 # --------------------------------------------------------------------------
